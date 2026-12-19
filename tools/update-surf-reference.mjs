@@ -29,6 +29,7 @@ const POINTS=[
 {id:'tohaku',name:'東伯',coast:'北',lat:35.5063461,lon:133.7040119},
 {id:'ishiwaki',name:'石脇',coast:'北〜北北西',lat:35.5175,lon:133.95}
 ];
+const OPTIONAL={m:['sea_surface_temperature','sea_level_height_msl'],w:['temperature_2m','precipitation','weather_code','is_day']};
 const FIELD_GROUPS={
  m:['wave_height','wave_direction','wave_period','swell_wave_height','swell_wave_direction','swell_wave_period'],
  w:['wind_speed_10m','wind_direction_10m']
@@ -38,13 +39,14 @@ export function validForecast(data,kind){
  return Array.isArray(h?.time)&&h.time.length>0&&FIELD_GROUPS[kind].every(k=>Array.isArray(h[k])&&h[k].length===h.time.length)&&h[FIELD_GROUPS[kind][0]].some(Number.isFinite);
 }
 export async function fetchForecast(p,kind){
- const q=new URLSearchParams({latitude:p.lat,longitude:p.lon,hourly:FIELD_GROUPS[kind].join(','),forecast_days:'4',timezone:'Asia/Tokyo'});
+ const q=new URLSearchParams({latitude:p.lat,longitude:p.lon,hourly:[...FIELD_GROUPS[kind],...OPTIONAL[kind]].join(','),forecast_days:'4',timezone:'Asia/Tokyo'});
  if(kind==='m')q.set('cell_selection','sea');else q.set('wind_speed_unit','kmh');
- const url=(kind==='m'?'https://marine-api.open-meteo.com/v1/marine?':'https://api.open-meteo.com/v1/forecast?')+q;
+ const endpoint=(kind==='m'?'https://marine-api.open-meteo.com/v1/marine?':'https://api.open-meteo.com/v1/forecast?');
  let error;
  for(let i=0;i<2;i++){
   try{
-   const r=await fetch(url,{signal:AbortSignal.timeout(15000)});
+   if(i===1)q.set('hourly',FIELD_GROUPS[kind].join(','));
+   const r=await fetch(endpoint+q,{signal:AbortSignal.timeout(15000)});
    if(!r.ok)throw Error('HTTP '+r.status);
    const data=await r.json();
    if(!validForecast(data,kind))throw Error('Invalid or empty forecast');
