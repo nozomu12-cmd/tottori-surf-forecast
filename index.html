@@ -69,7 +69,8 @@ th{color:#abc1c7;background:#10262f}
 </header>
 
 <main class="wrap">
-  <p class="notice">あなたの目安：波高1m以上・周期7秒以上。○＝両予報が条件達成、△＝予報不一致／風の確認が必要、×＝両予報が条件未達、参考＝外部照合なし。入水可否の判定ではありません。<br>予報：<a href="https://open-meteo.com/" target="_blank" rel="noopener">Open-Meteo</a>（DWD等）＋<a href="https://www.surf-life.blue/" target="_blank" rel="noopener">Surf life</a>。外部予報は6時間ごとに取得、12時間を超えるデータは照合から除外。</p>
+  <p class="notice">あなたの目安：波高1m以上・周期7秒以上。○＝両予報が条件達成、△＝予報不一致／風の確認が必要、×＝両予報が条件未達、参考＝外部照合なし。入水可否の判定ではありません。<br>予報：<a href="https://open-meteo.com/" target="_blank" rel="noopener">Open-Meteo</a>（DWD等）＋<a href="https://www.surf-life.blue/" target="_blank" rel="noopener">Surf life</a>。予報は6時間ごとの公開データとブラウザからの直接取得を併用。12時間を超えた予報は評価に使わず、古いデータと明示します。</p>
+  <p class="status" id="loadStatus" role="status" aria-live="polite">取得準備中...</p>
   <section class="overview" id="overview"></section>
   <section class="detail" id="detail"></section>
 
@@ -88,6 +89,8 @@ const POINTS=[
 let dayOffset=0;
 let cache={};
 let reference={points:{}};
+let loading=false,selectedDetail=null;
+const STORE_KEY="tottoriSurfForecast-v2",MAX_AGE=36*3600000,FRESH_AGE=12*3600000;
 const referenceIds={yodoe:395,nawakawa:393,daikoku:390,ishiwaki:387};
 const $=s=>document.querySelector(s);
 
@@ -109,11 +112,13 @@ function externalAt(id,time){
 }
 function assessment(id,time,r){
  const ext=externalAt(id,time),a=score(r?.wave,r?.period)[0],b=score(ext?.wave,ext?.period)[0];
+ if(r?.stale)return ['参考','mid','保存予報は12時間超のため評価対象外。最新情報を確認'];
+ if(a==='—'&&!ext)return ['—','','予報値が不足'];
  if(!ext)return ['参考','mid',a==='—'?'予報値が不足':`Open-Meteoのみ：${a==='○'?'1m・7秒を達成':'1m・7秒の条件未達'}`];
  if(a==='—')return ['参考','mid',`Surf lifeのみ：${b==='○'?'1m・7秒を達成':'1m・7秒の条件未達'}`];
  if(a!==b)return ['△','mid','予報不一致：1m・7秒の達成判断が分かれています'];
  if(a==='×')return ['×','bad','両予報とも波高1m・周期7秒の条件未達'];
- if(!Number.isFinite(r.wind)||Math.max(r.wind,ext.wind)>4)return ['△','mid','波条件は両予報で達成。風速4m/s超または風データ不足：現地確認'];
+ if(!Number.isFinite(r?.wind)||Math.max(r.wind,ext.wind)>4)return ['△','mid','波条件は両予報で達成。風速4m/s超または風データ不足：現地確認'];
  return ['○','good','両予報で波条件達成・風速4m/s以下'];
 }
 function referenceHtml(id,time,r){
@@ -136,32 +141,62 @@ function buildTimes(){
  const now=new Date(Date.now()+9*3600000).getUTCHours();
  sel.value=(Math.min(20,Math.max(5,now))).toString().padStart(2,'0')+':00';
 }
-async function fetchPoint(p){
- const c={lat:p.lat,lon:p.lon};
- const tz='Asia%2FTokyo';
- const marine=`https://marine-api.open-meteo.com/v1/marine?latitude=${c.lat}&longitude=${c.lon}&hourly=wave_height,wave_direction,wave_period,swell_wave_height,swell_wave_direction,swell_wave_period&forecast_days=4&timezone=${tz}`;
- const weather=`https://api.open-meteo.com/v1/forecast?latitude=${c.lat}&longitude=${c.lon}&hourly=wind_speed_10m,wind_direction_10m&wind_speed_unit=kmh&forecast_days=4&timezone=${tz}`;
- const [mr,wr]=await Promise.all([fetch(marine,{signal:AbortSignal.timeout(20000)}),fetch(weather,{signal:AbortSignal.timeout(20000)})]);
- if(!mr.ok||!wr.ok)throw new Error();
- const [m,w]=await Promise.all([mr.json(),wr.json()]);
- return {m,w};
+const FIELDS={m:['wave_height','wave_direction','wave_period','swell_wave_height','swell_wave_direction','swell_wave_period'],w:['wind_speed_10m','wind_direction_10m']};
+function age(entry){const n=Date.now()-Date.parse(entry?.fetchedAt);return Number.isFinite(n)&&n>=0?n:Infinity}
+function valid(entry,kind,maxAge=MAX_AGE){
+ const h=entry?.data?.hourly;
+ return age(entry)<=maxAge&&Array.isArray(h?.time)&&h.time.length>0&&FIELDS[kind].every(k=>Array.isArray(h[k])&&h[k].length===h.time.length)&&h[FIELDS[kind][0]].some(Number.isFinite);
+}
+function newest(a,b,k){return valid(a,k)&&(!valid(b,k)||age(a)<=age(b))?a:valid(b,k)?b:null}
+function readSaved(){try{const result=JSON.parse(localStorage.getItem(STORE_KEY))||{};for(const p of POINTS)for(const k of ['m','w'])if(result[p.id]?.[k])result[p.id][k].source='端末保存';return result}catch{return {}}}
+function save(){try{
+ const output={};for(const p of POINTS){output[p.id]={};for(const k of ['m','w'])if(valid(cache[p.id]?.[k],k))output[p.id][k]=cache[p.id][k];}
+ localStorage.setItem(STORE_KEY,JSON.stringify(output));
+ }catch{}}
+function errorLabel(e){return e?.name==='TimeoutError'||e?.name==='AbortError'?'時間切れ':e?.message?.startsWith('HTTP ')?e.message:e?.message==='予報値なし'?e.message:'通信失敗'}
+async function getJson(url,timeout=8000,retry=true){
+ let last;
+ for(let i=0;i<(retry?2:1);i++){
+  const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),timeout);
+  try{const r=await fetch(url,{signal:controller.signal,cache:'no-store'});
+   if(!r.ok)throw Error('HTTP '+r.status);
+   return await r.json();
+  }catch(e){last=e;}finally{clearTimeout(timer)}
+  if(i===0&&retry)await new Promise(r=>setTimeout(r,700));
+ }
+ throw last;
+}
+async function fetchKind(p,kind){
+ const q=new URLSearchParams({latitude:p.lat,longitude:p.lon,hourly:FIELDS[kind].join(','),forecast_days:'4',timezone:'Asia/Tokyo'});
+ if(kind==='m')q.set('cell_selection','sea');else q.set('wind_speed_unit','kmh');
+ const data=await getJson((kind==='m'?'https://marine-api.open-meteo.com/v1/marine?':'https://api.open-meteo.com/v1/forecast?')+q);
+ const entry={data,fetchedAt:new Date().toISOString(),source:'直接取得'};
+ if(!valid(entry,kind))throw Error('予報値なし');
+ return entry;
+}
+function at(entry,kind,key){
+ if(!valid(entry,kind))return {};
+ const h=entry.data.hourly,i=h.time.indexOf(key);
+ if(i<0)return {};
+ return Object.fromEntries(FIELDS[kind].map(k=>[k,Number.isFinite(h[k][i])?h[k][i]:null]));
 }
 function extractAt(data,time){
  if(!data)return null;
- const key=dateKey()+'T'+time;
- const i=data.m.hourly.time.indexOf(key);
- const wi=data.w.hourly.time.indexOf(key);
- if(i<0)return null;
- return {
-   wave:data.m.hourly.wave_height[i],
-   waveDir:data.m.hourly.wave_direction[i],
-   period:data.m.hourly.wave_period[i],
-   swell:data.m.hourly.swell_wave_height[i],
-   swellDir:data.m.hourly.swell_wave_direction[i],
-   swellPeriod:data.m.hourly.swell_wave_period[i],
-   wind:wi>=0?ms(data.w.hourly.wind_speed_10m[wi]):null,
-   windDir:wi>=0?data.w.hourly.wind_direction_10m[wi]:null
- };
+ const key=dateKey()+'T'+time, m=at(data.m,'m',key),w=at(data.w,'w',key);
+ if(![m.wave_height,m.wave_period,w.wind_speed_10m].some(Number.isFinite))return null;
+ return {wave:m.wave_height, waveDir:m.wave_direction, period:m.wave_period,
+ swell:m.swell_wave_height,swellDir:m.swell_wave_direction,swellPeriod:m.swell_wave_period,
+ wind:ms(w.wind_speed_10m),windDir:w.wind_direction_10m,
+ stale:(Number.isFinite(m.wave_height)&&age(data.m)>FRESH_AGE)||(Number.isFinite(w.wind_speed_10m)&&age(data.w)>FRESH_AGE)};
+}
+function statusHtml(id){
+ const d=cache[id]||{};
+ return ['m','w'].map(k=>{
+  const label=k==='m'?'波':'風',e=d[k],err=d.errors?.[k];
+  if(!valid(e,k))return label+'：取得不可'+(err?'（'+err+'）':'');
+  const time=new Date(e.fetchedAt).toLocaleString('ja-JP',{timeZone:'Asia/Tokyo',month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'});
+  return label+'：'+(age(e)>FRESH_AGE?'古い予報 / ':'')+(e.source||'保存済み')+' '+time+(err?'（直接取得失敗）':'');
+ }).join('<br>');
 }
 function renderOverview(){
  const time=$('#timeSelect').value;
@@ -170,7 +205,7 @@ function renderOverview(){
    if(!r){
      return `<div class="card" onclick="showDetail('${p.id}')">
        <div class="top"><div><div class="name">${p.name}</div><div class="coast">海岸向き ${p.coast}</div></div><div class="grade">—</div></div>
-       <div class="status">Open-Meteoデータなし</div>${referenceHtml(p.id,time,null)}
+       <div class="status">指定時刻のOpen-Meteoデータなし</div><div class="status">${statusHtml(p.id)}</div>${referenceHtml(p.id,time,null)}
      </div>`;
    }
    const [g,cl]=assessment(p.id,time,r);
@@ -181,43 +216,61 @@ function renderOverview(){
        <div class="mini"><div class="k">周期</div><div class="v">${r.period?.toFixed(1)??'—'}s</div></div>
        <div class="mini"><div class="k">風</div><div class="v">${r.wind?.toFixed(1)??'—'}m/s</div></div>
      </div>
-     ${referenceHtml(p.id,time,r)}
+     <div class="status">${statusHtml(p.id)}</div>${referenceHtml(p.id,time,r)}
    </div>`;
  }).join('');
 }
-function showDetail(id){
- const p=POINTS.find(x=>x.id===id),data=cache[id],d=$('#detail');
- if(!data){
-   d.className='detail open';
-   d.innerHTML=`<div class="detail-head"><b>${p.name} 詳細</b><button onclick="closeDetail()">閉じる</button></div><div class="notice">座標未設定またはデータ取得不可です。</div>`;
-   d.scrollIntoView({behavior:'smooth',block:'start'});return;
- }
- const key=dateKey();
- const rows=[];
- data.m.hourly.time.forEach((t,i)=>{
-   if(!t.startsWith(key))return;
-   const wi=data.w.hourly.time.indexOf(t);
-   rows.push({
-    time:t.slice(11,16),wave:data.m.hourly.wave_height[i],waveDir:data.m.hourly.wave_direction[i],
-    period:data.m.hourly.wave_period[i],swell:data.m.hourly.swell_wave_height[i],
-    swellDir:data.m.hourly.swell_wave_direction[i],swellPeriod:data.m.hourly.swell_wave_period[i],
-    wind:wi>=0?ms(data.w.hourly.wind_speed_10m[wi]):null,windDir:wi>=0?data.w.hourly.wind_direction_10m[wi]:null
-   });
+function showDetail(id,scroll=true){
+ selectedDetail=id;
+ const p=POINTS.find(x=>x.id===id),d=$('#detail');
+ const rows=Array.from({length:24},(_,i)=>{
+  const time=String(i).padStart(2,'0')+':00';return {time,...(extractAt(cache[id],time)||{})};
  });
  d.className='detail open';
  d.innerHTML=`<div class="detail-head"><div><b>${p.name} 詳細</b><div class="coast">海岸向き ${p.coast}</div></div><button onclick="closeDetail()">閉じる</button></div>
- <div class="table-wrap"><table><thead><tr><th>時間</th><th>評価</th><th>波高</th><th>波向</th><th>周期</th><th>うねり</th><th>うねり向</th><th>うねり周期</th><th>風</th><th>風向</th></tr></thead>
+ <div class="status">${statusHtml(id)}</div><div class="table-wrap"><table><thead><tr><th>時間</th><th>評価</th><th>波高</th><th>波向</th><th>周期</th><th>うねり</th><th>うねり向</th><th>うねり周期</th><th>風</th><th>風向</th></tr></thead>
  <tbody>${rows.map(r=>{const [g,cl]=assessment(id,r.time,r);return `<tr><td>${r.time}</td><td class="${cl}">${g}${referenceHtml(id,r.time,r)}</td><td>${r.wave?.toFixed(1)??'—'}m</td><td>${fmtDir(r.waveDir)}</td><td>${r.period?.toFixed(1)??'—'}s</td><td>${r.swell?.toFixed(1)??'—'}m</td><td>${fmtDir(r.swellDir)}</td><td>${r.swellPeriod?.toFixed(1)??'—'}s</td><td>${r.wind?.toFixed(1)??'—'}m/s</td><td>${fmtDir(r.windDir)}</td></tr>`}).join('')}</tbody></table></div>`;
- d.scrollIntoView({behavior:'smooth',block:'start'});
+ if(scroll)d.scrollIntoView({behavior:'smooth',block:'start'});
 }
-function closeDetail(){const d=$('#detail');d.className='detail';d.innerHTML=''}
-async function loadAll(){
- $('#overview').innerHTML=POINTS.map(p=>`<div class="card"><div class="name">${p.name}</div><div class="status">取得中...</div></div>`).join('');
- await Promise.all([
-  fetch('./data/surf-reference.json',{cache:'no-store',signal:AbortSignal.timeout(15000)}).then(r=>{if(!r.ok)throw Error();return r.json()}).then(d=>{reference=d.version===1?d:{points:{}}}).catch(()=>{reference={points:{}}}),
-  ...POINTS.map(async p=>{try{cache[p.id]=await fetchPoint(p)}catch(e){cache[p.id]=null}})
- ]);
- renderOverview();
+function closeDetail(){selectedDetail=null;const d=$('#detail');d.className='detail';d.innerHTML=''}
+async function loadAll(force=false){
+ if(loading)return;
+ loading=true;$('#reload').disabled=true;
+ const saved=readSaved();
+ const refreshView=()=>{renderOverview();if(selectedDetail)showDetail(selectedDetail,false)};
+ for(const p of POINTS){
+  const old=cache[p.id]||{},stored=saved[p.id]||{};
+  cache[p.id]={m:newest(old.m,stored.m,'m'),w:newest(old.w,stored.w,'w'),errors:{}};
+ }
+ refreshView();$('#loadStatus').textContent='予報を確認中...';
+ try{
+  try{
+   const d=await getJson('./data/surf-reference.json',5000,false);
+   if(d?.version!==1)throw Error('Invalid reference');
+   reference=d;
+   for(const p of POINTS)for(const k of ['m','w']){
+    const e=d.forecast?.[p.id]?.[k];
+    if(valid(e,k)){cache[p.id][k]=newest(cache[p.id][k],{...e,source:'公開予報'},k)}
+   }
+  }catch{reference={points:{}}}
+  save();refreshView();
+  const tasks=[];
+  for(const p of POINTS)for(const k of ['m','w']){
+   const current=cache[p.id][k];
+   if(force||!valid(current,k,FRESH_AGE)){
+    tasks.push(async()=>{
+     try{cache[p.id][k]=await fetchKind(p,k)}
+     catch(e){cache[p.id].errors[k]=errorLabel(e)}
+     refreshView();
+    });
+   }
+  }
+  // Keep requests bounded and avoid an all-or-nothing failure.
+  let i=0;await Promise.all(Array.from({length:Math.min(4,tasks.length)},async()=>{while(i<tasks.length)await tasks[i++]()}));
+  save();refreshView();
+  const available=POINTS.reduce((sum,p)=>sum+['m','w'].filter(k=>valid(cache[p.id][k],k,FRESH_AGE)).length,0);
+  $('#loadStatus').textContent='最新12時間以内の取得状況：'+available+'/12件'+(available<12?'。未取得・古い予報は各カードに表示。':'。')+' 表示時刻は日本時間。';
+ }finally{loading=false;$('#reload').disabled=false}
 }
 function setDay(n){
  dayOffset=n;
@@ -228,9 +281,9 @@ $('#todayBtn').onclick=()=>setDay(0);
 $('#tomorrowBtn').onclick=()=>setDay(1);
 $('#nextBtn').onclick=()=>setDay(2);
 $('#timeSelect').onchange=()=>{closeDetail();renderOverview()};
-$('#reload').onclick=loadAll;
+$('#reload').onclick=()=>loadAll(true);
 
-buildTimes();loadAll();
+buildTimes();loadAll(false);
 </script>
 </body>
 </html>
